@@ -50,6 +50,7 @@ export interface TransacaoCriacaoRequest {
   tagIds?: string[]
   metaOrigemId?: string
   metaDestinoId?: string
+  mesReferenciaInicial?: string
 }
 
 export interface TransferenciaRequest {

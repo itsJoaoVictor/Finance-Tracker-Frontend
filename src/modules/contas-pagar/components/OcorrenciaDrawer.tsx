@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef, DragEvent, ChangeEvent } from 'react'
+import { useEffect, useState, useCallback, useMemo, useRef, DragEvent, ChangeEvent } from 'react'
 import { ContaPagarOcorrencia } from '../../../types/contasPagar'
 import { contaService } from '../../../services/contaService'
 import { cartaoService } from '../../../services/cartaoService'
@@ -53,6 +53,34 @@ function compressImageToBase64(file: File, maxDimension = 1280, quality = 0.85):
   })
 }
 
+const MESES_CURTOS = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez']
+
+function addMonthsToYearMonth(year: number, monthIndex: number, offset: number): { year: number; monthIndex: number } {
+  const total = year * 12 + monthIndex + offset
+  return { year: Math.floor(total / 12), monthIndex: ((total % 12) + 12) % 12 }
+}
+
+function formatYearMonthIso(year: number, monthIndex: number): string {
+  return `${year}-${String(monthIndex + 1).padStart(2, '0')}-01`
+}
+
+function formatYearMonthLabel(year: number, monthIndex: number): string {
+  return `${MESES_CURTOS[monthIndex]}/${year}`
+}
+
+function calcularMesBaseFatura(dataStr: string, diaFechamento?: number): { year: number; monthIndex: number } {
+  const parts = (dataStr || '').split('-').map(Number)
+  const hoje = new Date()
+  const year = parts.length === 3 && !isNaN(parts[0]) ? parts[0] : hoje.getFullYear()
+  const monthIndex = parts.length === 3 && !isNaN(parts[1]) ? parts[1] - 1 : hoje.getMonth()
+  const day = parts.length === 3 && !isNaN(parts[2]) ? parts[2] : hoje.getDate()
+
+  if (diaFechamento != null && day >= diaFechamento) {
+    return addMonthsToYearMonth(year, monthIndex, 1)
+  }
+  return { year, monthIndex }
+}
+
 interface OcorrenciaDrawerProps {
   ocorrencia: ContaPagarOcorrencia
   onClose: () => void
@@ -86,6 +114,8 @@ export function OcorrenciaDrawer({
   const [contaId, setContaId] = useState(ocorrencia.contaPadraoId || '')
   const [cartaoId, setCartaoId] = useState('')
   const [dataPagamento, setDataPagamento] = useState(hoje)
+  const [totalParcelas, setTotalParcelas] = useState(1)
+  const [faturaOffset, setFaturaOffset] = useState(0)
   const [valorPago, setValorPago] = useState(
     ocorrencia.valorReal != null
       ? String(ocorrencia.valorReal)
@@ -95,7 +125,9 @@ export function OcorrenciaDrawer({
   )
 
   const [contas, setContas] = useState<{ id: string; nome: string; saldo: number }[]>([])
-  const [cartoes, setCartoes] = useState<{ id: string; nome: string }[]>([])
+  const [cartoes, setCartoes] = useState<
+    { id: string; nome: string; limiteDisponivel?: number; diaFechamento?: number }[]
+  >([])
   const [loading, setLoading] = useState(false)
 
   // Estados de leitura de Fatura / Boleto / Comprovante via IA
@@ -267,12 +299,75 @@ export function OcorrenciaDrawer({
     }
   }
 
+  const cartaoSelecionado = useMemo(
+    () => cartoes.find((c) => c.id === cartaoId) || null,
+    [cartoes, cartaoId],
+  )
+
+  const opcoesFatura = useMemo(() => {
+    const base = calcularMesBaseFatura(dataPagamento, cartaoSelecionado?.diaFechamento)
+    return [-1, 0, 1, 2, 3].map((offset) => {
+      const ym = addMonthsToYearMonth(base.year, base.monthIndex, offset)
+      const sufixo =
+        offset === 0
+          ? ' (fatura atual / padrão)'
+          : offset === -1
+          ? ' (mês anterior)'
+          : ` (+${offset} ${offset === 1 ? 'mês' : 'meses'})`
+      return {
+        offset,
+        year: ym.year,
+        monthIndex: ym.monthIndex,
+        value: formatYearMonthIso(ym.year, ym.monthIndex),
+        label: `${formatYearMonthLabel(ym.year, ym.monthIndex)}${sufixo}`,
+        shortLabel: formatYearMonthLabel(ym.year, ym.monthIndex),
+      }
+    })
+  }, [dataPagamento, cartaoSelecionado?.diaFechamento])
+
+  const faturaSelecionada = useMemo(
+    () => opcoesFatura.find((o) => o.offset === faturaOffset) || opcoesFatura[1],
+    [opcoesFatura, faturaOffset],
+  )
+
+  const resumoCartao = useMemo(() => {
+    const valTotal = parseFloat(valorPago.replace(',', '.'))
+    const valOriginal = parseFloat(valorReal.replace(',', '.'))
+    const n = Math.max(1, Math.min(96, Math.floor(totalParcelas || 1)))
+    if (isNaN(valTotal) || valTotal <= 0) return null
+
+    const valorParcela = valTotal / n
+    const juros =
+      !isNaN(valOriginal) && valOriginal > 0 && valTotal > valOriginal
+        ? valTotal - valOriginal
+        : 0
+    const fimYm = addMonthsToYearMonth(
+      faturaSelecionada.year,
+      faturaSelecionada.monthIndex,
+      n - 1,
+    )
+    const limiteExcedido =
+      cartaoSelecionado?.limiteDisponivel != null &&
+      valTotal > cartaoSelecionado.limiteDisponivel
+
+    return {
+      n,
+      valorParcela,
+      juros,
+      inicioLabel: faturaSelecionada.shortLabel,
+      fimLabel: formatYearMonthLabel(fimYm.year, fimYm.monthIndex),
+      limiteExcedido,
+    }
+  }, [valorPago, valorReal, totalParcelas, faturaSelecionada, cartaoSelecionado])
+
   const handlePagar = async (e: React.FormEvent) => {
     e.preventDefault()
     const val = parseFloat(valorPago.replace(',', '.'))
     if (isNaN(val) || val <= 0) return onToast('Informe o valor pago.', 'error')
     if (meio === 'CONTA' && !contaId) return onToast('Selecione a conta bancária.', 'error')
     if (meio === 'CARTAO' && !cartaoId) return onToast('Selecione o cartão de crédito.', 'error')
+
+    const parcelas = meio === 'CARTAO' ? Math.max(1, Math.min(96, Math.floor(totalParcelas || 1))) : 1
 
     setLoading(true)
     try {
@@ -284,8 +379,15 @@ export function OcorrenciaDrawer({
         valorPago: val,
         linhaDigitavel,
         observacao,
+        totalParcelas: meio === 'CARTAO' ? parcelas : null,
+        mesPrimeiraFatura: meio === 'CARTAO' ? faturaSelecionada.value : null,
       })
-      onToast('Conta marcada como PAGA e transação registrada!', 'success')
+      onToast(
+        meio === 'CARTAO'
+          ? `Conta marcada como PAGA e lançada em ${parcelas}x no cartão (1ª em ${faturaSelecionada.shortLabel})!`
+          : 'Conta marcada como PAGA e transação registrada!',
+        'success',
+      )
       onUpdated()
       onClose()
     } catch (err: any) {
@@ -628,24 +730,22 @@ export function OcorrenciaDrawer({
                   2. Registrar Pagamento
                 </div>
 
-                {ocorrencia.modeloTipo !== 'PARCELADO' && (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                    <button
-                      type="button"
-                      className={`contas-pagar__btn ${meio === 'CONTA' ? 'contas-pagar__btn--primary' : ''}`}
-                      onClick={() => setMeio('CONTA')}
-                    >
-                      Conta Bancária (Boleto/Débito)
-                    </button>
-                    <button
-                      type="button"
-                      className={`contas-pagar__btn ${meio === 'CARTAO' ? 'contas-pagar__btn--primary' : ''}`}
-                      onClick={() => setMeio('CARTAO')}
-                    >
-                      Cartão de Crédito
-                    </button>
-                  </div>
-                )}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className={`contas-pagar__btn ${meio === 'CONTA' ? 'contas-pagar__btn--primary' : ''}`}
+                    onClick={() => setMeio('CONTA')}
+                  >
+                    Conta Bancária (Boleto/Débito)
+                  </button>
+                  <button
+                    type="button"
+                    className={`contas-pagar__btn ${meio === 'CARTAO' ? 'contas-pagar__btn--primary' : ''}`}
+                    onClick={() => setMeio('CARTAO')}
+                  >
+                    Cartão de Crédito
+                  </button>
+                </div>
 
                 {meio === 'CONTA' ? (
                   <div className="cp-field">
@@ -667,6 +767,9 @@ export function OcorrenciaDrawer({
                       {cartoes.map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.nome}
+                          {c.limiteDisponivel != null
+                            ? ` (disp. ${formatarMoeda(c.limiteDisponivel)})`
+                            : ''}
                         </option>
                       ))}
                     </select>
@@ -675,7 +778,11 @@ export function OcorrenciaDrawer({
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                   <div className="cp-field">
-                    <label>Valor Efetivamente Pago (R$) *</label>
+                    <label>
+                      {meio === 'CARTAO'
+                        ? 'Valor Total com Juros (R$) *'
+                        : 'Valor Efetivamente Pago (R$) *'}
+                    </label>
                     <input
                       type="number"
                       step="0.01"
@@ -695,13 +802,94 @@ export function OcorrenciaDrawer({
                   </div>
                 </div>
 
+                {meio === 'CARTAO' && (
+                  <>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: '10px' }}>
+                      <div className="cp-field">
+                        <label>Parcelas *</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={96}
+                          step={1}
+                          value={totalParcelas}
+                          onChange={(e) =>
+                            setTotalParcelas(Math.max(1, Math.min(96, parseInt(e.target.value, 10) || 1)))
+                          }
+                          required
+                        />
+                      </div>
+                      <div className="cp-field">
+                        <label>Mês da 1ª Fatura *</label>
+                        <select
+                          value={faturaOffset}
+                          onChange={(e) => setFaturaOffset(Number(e.target.value))}
+                        >
+                          {opcoesFatura.map((op) => (
+                            <option key={op.offset} value={op.offset}>
+                              {op.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {resumoCartao && (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: '8px',
+                          fontSize: '0.8rem',
+                          lineHeight: 1.5,
+                          background: resumoCartao.limiteExcedido
+                            ? 'rgba(231, 76, 60, 0.12)'
+                            : 'rgba(22, 163, 74, 0.08)',
+                          border: `1px solid ${
+                            resumoCartao.limiteExcedido
+                              ? 'rgba(231, 76, 60, 0.4)'
+                              : 'rgba(22, 163, 74, 0.25)'
+                          }`,
+                        }}
+                      >
+                        <div>
+                          <strong>
+                            {resumoCartao.n}x de {formatarMoeda(resumoCartao.valorParcela)}
+                          </strong>
+                          {resumoCartao.juros > 0 && (
+                            <span style={{ color: '#e67e22', marginLeft: '6px' }}>
+                              · Juros/taxas: {formatarMoeda(resumoCartao.juros)}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ opacity: 0.85 }}>
+                          Faturas:{' '}
+                          <strong>
+                            {resumoCartao.n > 1
+                              ? `${resumoCartao.inicioLabel} a ${resumoCartao.fimLabel}`
+                              : resumoCartao.inicioLabel}
+                          </strong>
+                        </div>
+                        {resumoCartao.limiteExcedido && (
+                          <div style={{ color: '#e74c3c', fontWeight: 600, marginTop: '2px' }}>
+                            Atenção: o valor total excede o limite disponível do cartão (
+                            {formatarMoeda(cartaoSelecionado?.limiteDisponivel)}).
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+
                 <button
                   type="submit"
                   className="contas-pagar__btn contas-pagar__btn--primary"
                   disabled={loading}
                   style={{ justifyContent: 'center', padding: '11px' }}
                 >
-                  <CheckCircle2 size={16} /> Marcar como PAGA e Debitar
+                  <CheckCircle2 size={16} />{' '}
+                  {meio === 'CARTAO'
+                    ? 'Marcar como PAGA e Lançar no Cartão'
+                    : 'Marcar como PAGA e Debitar'}
                 </button>
               </form>
             )}

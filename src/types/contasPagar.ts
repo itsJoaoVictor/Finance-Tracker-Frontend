@@ -115,6 +115,8 @@ export interface PagarOcorrenciaRequest {
   valorPago: number
   linhaDigitavel?: string | null
   observacao?: string | null
+  totalParcelas?: number | null
+  mesPrimeiraFatura?: string | null
 }
 
 export interface GradeMensalResponse {
